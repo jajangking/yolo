@@ -126,6 +126,24 @@ button:hover{
   justify-content: space-between;
 }
 
+.ai-status {
+  font-size: 12px;
+  margin-top: 5px;
+  transition: all 0.3s;
+}
+
+.ai-status.active {
+  color: #0f0;
+  text-shadow: 0 0 10px #0f0;
+  animation: pulse 1.5s infinite;
+}
+
+@keyframes pulse {
+  0% { opacity: 1; }
+  50% { opacity: 0.5; }
+  100% { opacity: 1; }
+}
+
 input[type="range"] {
   accent-color: cyan;
   cursor: pointer;
@@ -226,6 +244,22 @@ input[type="text"]:focus {
     >
   </div>
 
+  <div class="control-group">
+    <label>
+      Groq API Key
+      <span id="ai-indicator" class="ai-status">OFFLINE</span>
+    </label>
+    <input 
+      type="password" 
+      id="groqKey" 
+      placeholder="Paste Groq API Key..."
+      oninput="updateGroqKey(this.value)"
+    >
+    <div style="font-size: 11px; color: #555; margin-top: 5px;">
+      AI akan memberikan deskripsi natural saat objek terdeteksi.
+    </div>
+  </div>
+
 </div>
 
 <div class="status">
@@ -263,7 +297,7 @@ let alreadySpoken = {};
 
 // Smooth tracking state
 let trackedBoxes = [];
-const SMOOTH_FACTOR = 0.35; // Lower = smoother but more lag, Higher = snappier but jittery
+const SMOOTH_FACTOR = 0.5; // Balanced: 0.5 provides a "sweet spot" between speed (gercep) and smoothness.
 
 // Letterboxing & Scaling state
 let modelScale = 1;
@@ -274,6 +308,79 @@ let padY = 0;
 let confidenceThreshold = 0.45;
 let targetFilter = "";
 let lastFrameTime = performance.now();
+
+// Groq AI Integration
+let groqApiKey = localStorage.getItem("groq_api_key") || "";
+let isAiThinking = false;
+let lastAiResponse = "";
+
+// Initialize key if exists
+window.addEventListener("DOMContentLoaded", () => {
+  if(groqApiKey) {
+    const keyInput = document.getElementById("groqKey");
+    if(keyInput) keyInput.value = groqApiKey;
+    updateGroqKey(groqApiKey);
+  }
+});
+
+function updateGroqKey(val){
+  groqApiKey = val.trim();
+  localStorage.setItem("groq_api_key", groqApiKey);
+  const indicator = document.getElementById("ai-indicator");
+  if(groqApiKey) {
+    indicator.innerText = "READY";
+    indicator.style.color = "cyan";
+  } else {
+    indicator.innerText = "OFFLINE";
+    indicator.style.color = "#555";
+  }
+}
+
+async function askGroq(objectLabel, movement, position) {
+  if (!groqApiKey || isAiThinking) return;
+
+  isAiThinking = true;
+  const indicator = document.getElementById("ai-indicator");
+  indicator.innerText = "THINKING...";
+  indicator.classList.add("active");
+
+  try {
+    const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "Authorization": `Bearer ${groqApiKey}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        model: "llama-3.1-8b-instant",
+        messages: [{
+          role: "system",
+          content: "Kamu adalah teman yang sedang mengawasi kamera CCTV bersamaku. Bicaralah dengan sangat santai, gunakan bahasa gaul/sehari-hari yang natural. DILARANG baku. DILARANG bilang 'Objek person berada di kanan'. Contoh respon: 'Eh, ada orang tuh di sebelah kanan, lagi diem aja dia.' atau 'Tuh, ada yang gerak-gerak di tengah.' Jangan sebut nama label teknis (seperti person) jika tidak perlu, sebut saja 'orang' atau 'benda'. Singkat saja, maksimal 1 kalimat."
+        }, {
+          role: "user",
+          content: `Ada "${objectLabel}" yang posisinya di ${position} dan statusnya ${movement}. Komentari secara santai.`
+        }],
+        max_tokens: 40,
+        temperature: 0.7 
+      })
+    });
+
+    const data = await response.json();
+    const text = data.choices[0].message.content.trim();
+    
+    addLog("AI: " + text);
+    speak(text);
+    lastAiResponse = text;
+
+  } catch (err) {
+    console.error("Groq Error:", err);
+    addLog("AI Error: Gagal menghubungi Groq.");
+  } finally {
+    isAiThinking = false;
+    indicator.innerText = "READY";
+    indicator.classList.remove("active");
+  }
+}
 
 function updateFilter(val){
   targetFilter = val.toLowerCase().trim();
@@ -606,48 +713,62 @@ async function detectFrame(){
   }
 
   const selectedBoxes = nms(boxes, 0.45);
-  
-  // Improved Smooth Tracking (Reference-safe)
+
+// Improved Smooth Tracking (Adaptive)
   const newTrackedBoxes = [];
-  trackedBoxes.forEach(t => t.used = false); // Reset flags
+  trackedBoxes.forEach(t => t.used = false);
   
   selectedBoxes.forEach(box => {
     let match = trackedBoxes.find(t => 
       !t.used && 
       t.label === box.label && 
-      Math.abs(t.bbox[0] - box.bbox[0]) < 150 && 
-      Math.abs(t.bbox[1] - box.bbox[1]) < 150
+      Math.abs(t.bbox[0] - box.bbox[0]) < 200 && 
+      Math.abs(t.bbox[1] - box.bbox[1]) < 200
     );
     
     if (match) {
       match.used = true;
-      const smoothedBbox = [];
-      for (let j = 0; j < 4; j++) {
-        smoothedBbox[j] = match.bbox[j] + (box.bbox[j] - match.bbox[j]) * SMOOTH_FACTOR;
-      }
+      
+      const dx = Math.abs(box.bbox[0] - match.bbox[0]);
+      const dy = Math.abs(box.bbox[1] - match.bbox[1]);
+      const isMoving = (dx > 5 || dy > 5);
+      const midX = (box.bbox[0] + box.bbox[2]) / 2;
+      const pos = midX < cw/3 ? "kiri" : midX > (2*cw/3) ? "kanan" : "tengah";
+      
       newTrackedBoxes.push({
         ...box,
-        bbox: smoothedBbox
+        isMoving,
+        pos,
+        bbox: box.bbox
       });
     } else {
       newTrackedBoxes.push(box);
     }
     
+    // AI Groq / Voice Logic
     if(!alreadySpoken[box.label]){
       alreadySpoken[box.label] = true;
-      addLog("Detected: " + box.label);
-      speak("Terdeteksi " + box.label);
-      setTimeout(() => { alreadySpoken[box.label] = false; }, 8000);
+      if(groqApiKey) {
+        // Find the current tracking state by label to ensure correct context
+        const state = newTrackedBoxes.find(t => t.label === box.label);
+        askGroq(box.label, state.isMoving ? "sedang bergerak" : "diam", state.pos);
+      } else {
+        addLog("Detected: " + box.label);
+        speak("Terdeteksi " + box.label);
+      }
+      setTimeout(() => { alreadySpoken[box.label] = false; }, 10000);
     }
   });
   
   trackedBoxes = newTrackedBoxes;
 
-  trackedBoxes.forEach(box => {
-    drawBox(box.bbox[0], box.bbox[1], box.bbox[2] - box.bbox[0], box.bbox[3] - box.bbox[1], box.label, box.confidence);
-  });
+  // Optimized Drawing: Draw directly from trackedBoxes
+  for (let i = 0; i < trackedBoxes.length; i++) {
+    const b = trackedBoxes[i].bbox;
+    drawBox(b[0], b[1], b[2] - b[0], b[3] - b[1], trackedBoxes[i].label, trackedBoxes[i].confidence);
+  }
 
-  if (logBox.children.length > 15) {
+  if (logBox.children.length > 10) {
     logBox.removeChild(logBox.lastChild);
   }
 
