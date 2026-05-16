@@ -1,0 +1,696 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+<title>YOLOv8n Local AI Camera</title>
+
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web/dist/ort.min.js"></script>
+
+<style>
+
+*{
+  margin:0;
+  padding:0;
+  box-sizing:border-box;
+  font-family:Arial,sans-serif;
+}
+
+body{
+  background:#000;
+  color:white;
+  display:flex;
+  flex-direction:column;
+  align-items:center;
+  min-height:100vh;
+  padding-bottom: 30px;
+}
+
+h1{
+  margin:15px;
+  color:cyan;
+  text-shadow:0 0 20px cyan;
+}
+
+.container{
+  position:relative;
+  width:95vw;
+  max-width:1000px;
+  border-radius:20px;
+  overflow:hidden;
+  border:2px solid cyan;
+  box-shadow:0 0 30px rgba(0,255,255,.4);
+  background: black;
+}
+
+video{
+  width:100%;
+  display:block;
+}
+
+canvas{
+  position:absolute;
+  top:0;
+  left:0;
+  width:100% !important;
+  height:100% !important;
+  z-index: 999;
+  pointer-events: none;
+}
+
+.panel{
+  margin-top:15px;
+  display:flex;
+  gap:10px;
+  flex-wrap:wrap;
+  justify-content:center;
+}
+
+button{
+  padding:12px 20px;
+  border:none;
+  border-radius:12px;
+  background:cyan;
+  color:black;
+  font-weight:bold;
+  cursor:pointer;
+  font-size:16px;
+}
+
+button:hover{
+  transform:scale(1.05);
+}
+
+.status{
+  margin-top:15px;
+  background:#111;
+  padding:12px 20px;
+  border-radius:12px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  width: 95vw;
+  max-width: 1000px;
+}
+
+.fps{
+  color: #0f0;
+  font-family: monospace;
+  font-weight: bold;
+}
+
+.controls{
+  margin-top: 15px;
+  display: flex;
+  flex-direction: column;
+  gap: 15px;
+  width: 95vw;
+  max-width: 1000px;
+  background: #111;
+  padding: 20px;
+  border-radius: 15px;
+  border: 1px solid #333;
+}
+
+.control-group{
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.control-group label{
+  font-size: 14px;
+  color: #888;
+  display: flex;
+  justify-content: space-between;
+}
+
+input[type="range"] {
+  accent-color: cyan;
+  cursor: pointer;
+}
+
+input[type="text"] {
+  background: #222;
+  border: 1px solid #444;
+  color: white;
+  padding: 10px;
+  border-radius: 8px;
+  outline: none;
+}
+
+input[type="text"]:focus {
+  border-color: cyan;
+}
+
+.log{
+  margin-top:15px;
+  width:95vw;
+  max-width:1000px;
+  max-height:180px;
+  overflow:auto;
+  background:#111;
+  border-radius:12px;
+  padding:10px;
+  font-size:13px;
+}
+
+.log div{
+  margin-bottom:5px;
+  border-bottom:1px solid rgba(255,255,255,.1);
+  padding-bottom:5px;
+}
+
+</style>
+</head>
+<body>
+
+<h1>🤖 YOLOv8n AI Vision</h1>
+
+<div class="container">
+
+  <video
+    id="video"
+    autoplay
+    playsinline
+    muted
+  ></video>
+
+  <canvas id="canvas"></canvas>
+
+</div>
+
+<div class="panel">
+
+  <button onclick="startAI()">
+    START AI
+  </button>
+
+  <button onclick="switchCamera()">
+    SWITCH CAMERA
+  </button>
+
+  <button onclick="toggleVoice()">
+    VOICE
+  </button>
+
+</div>
+
+<div class="controls">
+  
+  <div class="control-group">
+    <label>
+      Target Filter (e.g. person, car)
+      <span id="filter-status">ALL</span>
+    </label>
+    <input 
+      type="text" 
+      id="filterInput" 
+      placeholder="Ketik nama objek..."
+      oninput="updateFilter(this.value)"
+    >
+  </div>
+
+  <div class="control-group">
+    <label>
+      Confidence Threshold
+      <span id="thresh-val">45%</span>
+    </label>
+    <input 
+      type="range" 
+      min="10" 
+      max="95" 
+      value="45" 
+      oninput="updateThreshold(this.value)"
+    >
+  </div>
+
+</div>
+
+<div class="status">
+  <span id="statusText">Menunggu AI...</span>
+  <span class="fps" id="fpsDisplay">0 FPS</span>
+</div>
+
+<div class="log" id="log"></div>
+
+<script>
+
+const video =
+  document.getElementById("video");
+
+const canvas =
+  document.getElementById("canvas");
+
+const ctx =
+  canvas.getContext("2d");
+
+const statusText =
+  document.getElementById("statusText");
+
+const fpsDisplay =
+  document.getElementById("fpsDisplay");
+
+const logBox =
+  document.getElementById("log");
+
+let session;
+
+let facingMode = "environment";
+let voiceEnabled = true;
+let alreadySpoken = {};
+
+// Smooth tracking state
+let trackedBoxes = [];
+const SMOOTH_FACTOR = 0.35; // Lower = smoother but more lag, Higher = snappier but jittery
+
+// Letterboxing & Scaling state
+let modelScale = 1;
+let padX = 0;
+let padY = 0;
+
+// Feature states
+let confidenceThreshold = 0.45;
+let targetFilter = "";
+let lastFrameTime = performance.now();
+
+function updateFilter(val){
+  targetFilter = val.toLowerCase().trim();
+  document.getElementById("filter-status").innerText = 
+    targetFilter === "" ? "ALL" : "FILTER: " + targetFilter.toUpperCase();
+}
+
+function updateThreshold(val){
+  confidenceThreshold = val / 100;
+  document.getElementById("thresh-val").innerText = val + "%";
+}
+
+function speak(text){
+
+  if(!voiceEnabled) return;
+
+  const utter =
+    new SpeechSynthesisUtterance(text);
+
+  utter.lang = "id-ID";
+
+  speechSynthesis.speak(utter);
+}
+
+function toggleVoice(){
+
+  voiceEnabled =
+    !voiceEnabled;
+
+  statusText.innerText =
+    voiceEnabled
+    ? "Voice aktif 🔊"
+    : "Voice nonaktif 🔇";
+}
+
+// Optimization: Pre-allocate static buffers
+const tempCanvas = document.createElement("canvas");
+tempCanvas.width = 640;
+tempCanvas.height = 640;
+const tempCtx = tempCanvas.getContext("2d");
+const inputData = new Float32Array(3 * 640 * 640);
+
+const labels = [
+"person","bicycle","car","motorcycle","airplane","bus","train","truck","boat","traffic light",
+"fire hydrant","stop sign","parking meter","bench","bird","cat","dog","horse","sheep","cow",
+"elephant","bear","zebra","giraffe","backpack","umbrella","handbag","tie","suitcase","frisbee",
+"skis","snowboard","sports ball","kite","baseball bat","baseball glove","skateboard","surfboard","tennis racket","bottle",
+"wine glass","cup","fork","knife","spoon","bowl","banana","apple","sandwich","orange",
+"broccoli","carrot","hot dog","pizza","donut","cake","chair","couch","potted plant","bed",
+"dining table","toilet","tv","laptop","mouse","remote","keyboard","cell phone","microwave","oven",
+"toaster","sink","refrigerator","book","clock","vase","scissors","teddy bear","hair drier","toothbrush"
+];
+
+function addLog(text){
+
+  const div =
+    document.createElement("div");
+
+  div.innerText =
+    "[" +
+    new Date().toLocaleTimeString() +
+    "] " +
+    text;
+
+  logBox.prepend(div);
+}
+
+async function startCamera(){
+
+  const stream =
+    await navigator.mediaDevices.getUserMedia({
+
+      video:{
+        facingMode:facingMode
+      },
+
+      audio:false
+    });
+
+  video.srcObject = stream;
+
+  return new Promise(resolve=>{
+
+    video.onloadedmetadata = ()=>{
+
+      resolve();
+    };
+  });
+}
+
+async function switchCamera(){
+
+  facingMode =
+    facingMode === "environment"
+    ? "user"
+    : "environment";
+
+  if(video.srcObject){
+
+    video.srcObject
+      .getTracks()
+      .forEach(track=>track.stop());
+  }
+
+  await startCamera();
+
+  statusText.innerText =
+    "Camera switched";
+}
+
+async function loadYOLO(){
+
+  statusText.innerText =
+    "Loading YOLOv8n...";
+
+  session =
+    await ort.InferenceSession.create(
+      "./yolov8n.onnx",
+      {
+        executionProviders: ["webgl", "wasm"]
+      }
+    );
+
+  statusText.innerText =
+    "YOLOv8n loaded 🔥 (" + session.handler.provider + ")";
+
+  addLog("YOLOv8n loaded on " + session.handler.provider);
+}
+
+function iou(boxA, boxB) {
+  const xA = Math.max(boxA[0], boxB[0]);
+  const yA = Math.max(boxA[1], boxB[1]);
+  const xB = Math.min(boxA[2], boxB[2]);
+  const yB = Math.min(boxA[3], boxB[3]);
+  const interArea = Math.max(0, xB - xA) * Math.max(0, yB - yA);
+  if (interArea === 0) return 0;
+  const boxAArea = (boxA[2] - boxA[0]) * (boxA[3] - boxA[1]);
+  const boxBArea = (boxB[2] - boxB[0]) * (boxB[3] - boxB[1]);
+  return interArea / (boxAArea + boxBArea - interArea);
+}
+
+function nms(boxes, threshold) {
+  boxes.sort((a, b) => b.confidence - a.confidence);
+  const result = [];
+  while (boxes.length > 0) {
+    const current = boxes.shift();
+    result.push(current);
+    // Multi-class NMS: only suppress boxes of the same class
+    boxes = boxes.filter(box => {
+      if (box.classIndex !== current.classIndex) return true;
+      return iou(current.bbox, box.bbox) < threshold;
+    });
+  }
+  return result;
+}
+
+function preprocess(){
+  const vw = video.videoWidth;
+  const vh = video.videoHeight;
+  
+  // Calculate scale and padding to maintain aspect ratio (letterboxing)
+  modelScale = Math.min(640 / vw, 640 / vh);
+  const scaledW = vw * modelScale;
+  const scaledH = vh * modelScale;
+  padX = (640 - scaledW) / 2;
+  padY = (640 - scaledH) / 2;
+
+  tempCtx.fillStyle = "black";
+  tempCtx.fillRect(0, 0, 640, 640);
+  tempCtx.drawImage(video, padX, padY, scaledW, scaledH);
+  
+  const { data } = tempCtx.getImageData(0, 0, 640, 640);
+
+  const stride = 640 * 640;
+  for(let i=0; i<stride; i++){
+    inputData[i] = data[i*4] / 255;
+    inputData[i + stride] = data[i*4 + 1] / 255;
+    inputData[i + stride*2] = data[i*4 + 2] / 255;
+  }
+
+  return new ort.Tensor("float32", inputData, [1,3,640,640]);
+}
+
+function drawBox(
+  x,
+  y,
+  w,
+  h,
+  label,
+  confidence
+){
+  if (w < 10 || h < 10) return; 
+
+  // Remove expensive shadowBlur for performance
+  ctx.strokeStyle = "cyan";
+  ctx.lineWidth = 2;
+  
+  // Draw main box with transparency
+  ctx.fillStyle = "rgba(0, 255, 255, 0.1)";
+  ctx.fillRect(x, y, w, h);
+  
+  // Draw corner brackets
+  const len = Math.min(w, h) * 0.15;
+  ctx.beginPath();
+  ctx.moveTo(x, y + len); ctx.lineTo(x, y); ctx.lineTo(x + len, y);
+  ctx.moveTo(x + w - len, y); ctx.lineTo(x + w, y); ctx.lineTo(x + w, y + len);
+  ctx.moveTo(x + w, y + h - len); ctx.lineTo(x + w, y + h); ctx.lineTo(x + w - len, y + h);
+  ctx.moveTo(x + len, y + h); ctx.lineTo(x, y + h); ctx.lineTo(x, y + h - len);
+  ctx.stroke();
+
+  // Floating futuristic label with clamping
+  const text = label.toUpperCase() + " [" + Math.round(confidence * 100) + "%]";
+  ctx.font = "bold 12px monospace";
+  const tw = ctx.measureText(text).width;
+  
+  // Clamp label position
+  const labelX = Math.max(0, Math.min(x, canvas.width - tw - 10));
+  const labelY = Math.max(20, y);
+
+  ctx.fillStyle = "rgba(0, 0, 0, 0.8)";
+  ctx.fillRect(labelX, labelY - 20, tw + 10, 20);
+  
+  ctx.fillStyle = "cyan";
+  ctx.fillText(text, labelX + 5, labelY - 5);
+}
+
+// Helper for rounded rect if not supported
+if (!CanvasRenderingContext2D.prototype.fillRoundedRect) {
+  CanvasRenderingContext2D.prototype.fillRoundedRect = function(x, y, w, h, r) {
+    this.beginPath();
+    this.moveTo(x + r, y);
+    this.lineTo(x + w - r, y);
+    this.quadraticCurveTo(x + w, y, x + w, y + r);
+    this.lineTo(x + w, y + h - r);
+    this.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+    this.lineTo(x + r, y + h);
+    this.quadraticCurveTo(x, y + h, x, y + h - r);
+    this.lineTo(x, y + r);
+    this.quadraticCurveTo(x, y, x + r, y);
+    this.closePath();
+    this.fill();
+  };
+}
+
+async function detectFrame(){
+
+  if(!session) return;
+
+  // FPS Calculation
+  const now = performance.now();
+  const dt = now - lastFrameTime;
+  lastFrameTime = now;
+  const fps = 1000 / dt;
+  fpsDisplay.innerText = Math.round(fps) + " FPS";
+
+  const rect = video.getBoundingClientRect();
+  if (canvas.width !== rect.width || canvas.height !== rect.height) {
+    canvas.width = rect.width;
+    canvas.height = rect.height;
+  }
+
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  const tensor = preprocess();
+
+  // Handle different potential input names
+  const inputName = session.inputNames.includes("images") ? "images" : session.inputNames[0];
+  const outputName = session.outputNames[0];
+
+  const results = await session.run({ [inputName]: tensor });
+  const output = results[outputName].data;
+
+  const boxes = [];
+  const cw = canvas.width;
+  const ch = canvas.height;
+
+  // Scaling factors for letterboxing mapping
+  const sw = 640 - 2 * padX;
+  const sh = 640 - 2 * padY;
+
+  for(let i=0; i<8400; i++){
+    let maxClassScore = 0;
+    let classIndex = -1;
+
+    for(let c=4; c<84; c++){
+      const score = output[c * 8400 + i];
+      if(score > maxClassScore){
+        maxClassScore = score;
+        classIndex = c - 4;
+      }
+    }
+
+    // Use dynamic confidenceThreshold
+    if(maxClassScore > confidenceThreshold){
+      let x = output[0 * 8400 + i];
+      let y = output[1 * 8400 + i];
+      let w = output[2 * 8400 + i];
+      let h = output[3 * 8400 + i];
+
+      // Robust scale detection
+      if (x > 1.2 || y > 1.2 || w > 1.2 || h > 1.2) {
+        x /= 640; y /= 640; w /= 640; h /= 640;
+      }
+
+      // Map from 640x640 (with letterbox) back to video coordinates, then to canvas
+      const x_vid = (x * 640 - padX) / sw;
+      const y_vid = (y * 640 - padY) / sh;
+      const w_vid = (w * 640) / sw;
+      const h_vid = (h * 640) / sh;
+
+      const left = (x_vid - w_vid/2) * cw;
+      const top = (y_vid - h_vid/2) * ch;
+      const width = w_vid * cw;
+      const height = h_vid * ch;
+
+      const label = labels[classIndex] || "object";
+
+      // Apply Target Filter
+      if (targetFilter !== "" && !label.toLowerCase().includes(targetFilter)) {
+        continue;
+      }
+
+      boxes.push({
+        bbox: [left, top, left + width, top + height],
+        confidence: maxClassScore,
+        classIndex: classIndex,
+        label: label
+      });
+    }
+  }
+
+  const selectedBoxes = nms(boxes, 0.45);
+  
+  // Improved Smooth Tracking (Reference-safe)
+  const newTrackedBoxes = [];
+  trackedBoxes.forEach(t => t.used = false); // Reset flags
+  
+  selectedBoxes.forEach(box => {
+    let match = trackedBoxes.find(t => 
+      !t.used && 
+      t.label === box.label && 
+      Math.abs(t.bbox[0] - box.bbox[0]) < 150 && 
+      Math.abs(t.bbox[1] - box.bbox[1]) < 150
+    );
+    
+    if (match) {
+      match.used = true;
+      const smoothedBbox = [];
+      for (let j = 0; j < 4; j++) {
+        smoothedBbox[j] = match.bbox[j] + (box.bbox[j] - match.bbox[j]) * SMOOTH_FACTOR;
+      }
+      newTrackedBoxes.push({
+        ...box,
+        bbox: smoothedBbox
+      });
+    } else {
+      newTrackedBoxes.push(box);
+    }
+    
+    if(!alreadySpoken[box.label]){
+      alreadySpoken[box.label] = true;
+      addLog("Detected: " + box.label);
+      speak("Terdeteksi " + box.label);
+      setTimeout(() => { alreadySpoken[box.label] = false; }, 8000);
+    }
+  });
+  
+  trackedBoxes = newTrackedBoxes;
+
+  trackedBoxes.forEach(box => {
+    drawBox(box.bbox[0], box.bbox[1], box.bbox[2] - box.bbox[0], box.bbox[3] - box.bbox[1], box.label, box.confidence);
+  });
+
+  if (logBox.children.length > 15) {
+    logBox.removeChild(logBox.lastChild);
+  }
+
+  requestAnimationFrame(detectFrame);
+}
+
+async function startAI(){
+
+  try{
+
+    statusText.innerText =
+      "Mengaktifkan kamera...";
+
+    await startCamera();
+
+    await loadYOLO();
+
+    addLog(
+      "AI started"
+    );
+
+    speak(
+      "AI aktif"
+    );
+
+    detectFrame();
+
+  }catch(err){
+
+    console.error(err);
+
+    statusText.innerText =
+      "ERROR: " +
+      err.message;
+
+    addLog(
+      "ERROR: " +
+      err.message
+    );
+  }
+}
+
+</script>
+
+</body>
+</html>
